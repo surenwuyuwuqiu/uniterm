@@ -132,7 +132,7 @@ type App struct {
 	// constructors. Resolved at startup; finalized by bootstrap in a later task.
 	dataDir           string
 	credentialStore   *credentials.Store
-	storesReady       bool
+	storesReady       atomic.Bool
 	chatCancel        atomic.Pointer[context.CancelFunc] // F-308: active stream cancellation, per-call swap so overlap is safe
 	aiRequests        stdsync.Map                        // request ID -> *aiRequestState (chat, including retry waits)
 	compactionCancels stdsync.Map                        // request ID -> context.CancelFunc; independent of chat streams
@@ -163,6 +163,11 @@ type App struct {
 	chatGPTOnce       stdsync.Once
 	chatGPTManager    *siwc.Manager
 	chatGPTManagerErr error
+
+	// In-process FluidUI event sink: receives every App.emit() directly without
+	// WebView JSON/IPC serialization overhead.
+	uiEventSinkMu stdsync.RWMutex
+	uiEventSink   func(name string, data []any) bool
 
 	// Copilot runtime-owned credentials are separate from uniTerm's keychain
 	// records; the manager is started lazily by desktop-only settings/inference.
@@ -294,11 +299,25 @@ func NewApp(webviewDataPath string) *App {
 	return a
 }
 
+// setUIEventSink installs an in-process listener for App.emit() calls (used by
+// the native FluidUI host so terminal output and backend events stream directly).
+func (a *App) setUIEventSink(fn func(name string, data []any) bool) {
+	a.uiEventSinkMu.Lock()
+	a.uiEventSink = fn
+	a.uiEventSinkMu.Unlock()
+}
+
 // emit is a v3 helper that forwards an event to the frontend. It no-ops when
 // the application reference is not yet attached (e.g. in unit tests that build
 // an App without a running Wails runtime), matching the previous
 // `if a.ctx != nil` defensiveness.
 func (a *App) emit(name string, data ...any) {
+	a.uiEventSinkMu.RLock()
+	sink := a.uiEventSink
+	a.uiEventSinkMu.RUnlock()
+	if sink != nil && sink(name, data) {
+		return
+	}
 	if a.app == nil {
 		return
 	}
@@ -601,7 +620,7 @@ func (a *App) initStores(dataDir string, upgrade bool) {
 		}
 	}
 
-	a.storesReady = true
+	a.storesReady.Store(true)
 
 	// External-agent MCP server: auto-start when enabled in settings, or when
 	// explicitly requested via CLI (--start-mcp) / deep link (uniterm://mcp/start).
